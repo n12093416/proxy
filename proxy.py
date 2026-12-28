@@ -1,10 +1,12 @@
 import ipaddress
 import os
-from contextlib import asynccontextmanager
-from urllib.parse import urlparse
+import socket
+from urllib.parse import urljoin, urlparse
+
 import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+
+app = FastAPI()
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -15,99 +17,165 @@ HOP_BY_HOP_HEADERS = {
     "trailers",
     "transfer-encoding",
     "upgrade",
-    "host",
     "content-length",
+    "content-encoding",
 }
 
-# 선택: 쉼표로 구분해 제한하고 싶을 때만 사용 (예: "users.roblox.com,apis.roblox.com")
-# 비워 두면 모든 외부 도메인 허용
-ALLOWED_HOSTS = {
+BLOCKED_HOSTS = {
     h.strip().lower()
-    for h in os.environ.get("ALLOWED_HOSTS", "").split(",")
+    for h in os.environ.get("BLOCKED_HOSTS", "localhost,127.0.0.1,0.0.0.0").split(",")
     if h.strip()
 }
 
+TIMEOUT_SECONDS = float(os.environ.get("PROXY_TIMEOUT", "25.0"))
+
+
+def _normalize_host(raw_host: str) -> str:
+    host = raw_host.strip().lower()
+    if host.startswith("http://") or host.startswith("https://"):
+        host = urlparse(host).netloc.lower()
+    if ":" in host and not host.startswith("["):
+        host = host.split(":", 1)[0]
+    return host.strip("[]")
+
 
 def _is_blocked_host(host: str) -> bool:
-    h = host.lower().strip()
-    if not h or h in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
-        return True
-    if ALLOWED_HOSTS and h not in ALLOWED_HOSTS:
+    if not host or host in BLOCKED_HOSTS:
         return True
     try:
-        ip = ipaddress.ip_address(h)
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+        ip = ipaddress.ip_address(host)
+        return (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
     except ValueError:
-        return False
+        pass
 
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    app.state.client = httpx.AsyncClient(
-        timeout=httpx.Timeout(60.0, connect=10.0),
-        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-        follow_redirects=False,
-    )
     try:
-        yield
-    finally:
-        await app.state.client.aclose()
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        for info in infos:
+            ip_str = info[4][0].split("%", 1)[0]
+            ip = ipaddress.ip_address(ip_str)
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+                or ip.is_unspecified
+            ):
+                return True
+    except socket.gaierror:
+        return False
+    return False
 
 
-app = FastAPI(lifespan=lifespan)
+def _rewrite_location(location: str, upstream_url: str, proxy_base: str) -> str:
+    resolved = urljoin(upstream_url, location)
+    parsed = urlparse(resolved)
+    if not parsed.netloc:
+        return location
+    target_host = _normalize_host(parsed.netloc)
+    path = parsed.path.lstrip("/")
+    query = f"?{parsed.query}" if parsed.query else ""
+    fragment = f"#{parsed.fragment}" if parsed.fragment else ""
+    return f"{proxy_base}/proxy/{target_host}/{path}{query}{fragment}"
+
+
+def _sanitize_set_cookie(cookie_value: str) -> str:
+    parts = [p.strip() for p in cookie_value.split(";")]
+    cleaned = []
+    for part in parts:
+        lower = part.lower()
+        if lower.startswith("domain="):
+            continue
+        if lower == "samesite=none":
+            continue
+        cleaned.append(part)
+    return "; ".join(cleaned)
+
+
+def _build_forward_headers(request: Request, target_host: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    skip = HOP_BY_HOP_HEADERS | {"host", "content-length"}
+    for k, v in request.headers.items():
+        if k.lower() in skip:
+            continue
+        headers[k] = v
+    headers["Host"] = target_host
+    return headers
 
 
 @app.get("/healthz")
-async def healthz():
-    return PlainTextResponse("ok", status_code=200)
+async def healthz() -> Response:
+    return Response(content="ok", media_type="text/plain")
 
 
 @app.api_route(
     "/proxy/{host}/{path:path}",
-    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
 )
-async def dynamic_proxy(request: Request, host: str, path: str):
-    if _is_blocked_host(host):
-        return PlainTextResponse("Blocked host", status_code=403)
+@app.api_route(
+    "/proxy/{host}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+)
+async def dynamic_proxy(host: str, request: Request, path: str = "") -> Response:
+    target_host = _normalize_host(host)
+    if _is_blocked_host(target_host):
+        raise HTTPException(status_code=403, detail="Blocked host")
 
-    client: httpx.AsyncClient = request.app.state.client
-    target_url = f"https://{host}/{path}"
+    clean_path = path.lstrip("/")
+    query_str = request.url.query
+    upstream_url = f"https://{target_host}/{clean_path}"
+    if query_str:
+        upstream_url = f"{upstream_url}?{query_str}"
 
-    parsed = urlparse(target_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return PlainTextResponse("Invalid target", status_code=400)
-
-    headers = {
-        k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS
-    }
     body = await request.body()
+    forward_headers = _build_forward_headers(request, target_host)
 
-    upstream_req = client.build_request(
-        method=request.method,
-        url=target_url,
-        params=request.query_params,
-        headers=headers,
-        content=body,
+    forwarded_proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    forwarded_host = request.headers.get("x-forwarded-host") or request.headers.get(
+        "host", request.url.netloc
     )
+    proxy_base = f"{forwarded_proto}://{forwarded_host}".rstrip("/")
 
     try:
-        upstream_resp = await client.send(upstream_req, stream=True)
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=httpx.Timeout(TIMEOUT_SECONDS),
+        ) as client:
+            upstream_resp = await client.request(
+                method=request.method,
+                url=upstream_url,
+                headers=forward_headers,
+                content=body if body else None,
+            )
     except httpx.HTTPError as exc:
-        return PlainTextResponse(f"Upstream error: {exc}", status_code=502)
+        raise HTTPException(status_code=502, detail=f"Upstream error: {exc}") from exc
 
-    resp_headers = {
-        k: v for k, v in upstream_resp.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS
-    }
+    resp_headers: dict[str, str] = {}
+    set_cookies: list[str] = []
 
-    async def iter_chunks():
-        try:
-            async for chunk in upstream_resp.aiter_bytes():
-                yield chunk
-        finally:
-            await upstream_resp.aclose()
+    for k, v in upstream_resp.headers.multi_items():
+        lk = k.lower()
+        if lk in HOP_BY_HOP_HEADERS:
+            continue
+        if lk == "location":
+            resp_headers[k] = _rewrite_location(v, str(upstream_resp.url), proxy_base)
+        elif lk == "set-cookie":
+            set_cookies.append(_sanitize_set_cookie(v))
+        else:
+            resp_headers[k] = v
 
-    return StreamingResponse(
-        iter_chunks(),
+    response = Response(
+        content=upstream_resp.content,
         status_code=upstream_resp.status_code,
         headers=resp_headers,
     )
+    for cookie in set_cookies:
+        response.headers.append("set-cookie", cookie)
+    return response
