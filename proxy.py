@@ -1,10 +1,10 @@
+import ipaddress
 import os
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
-
-TARGET_URL = os.environ.get("TARGET_URL", "").rstrip("/")
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -19,15 +19,33 @@ HOP_BY_HOP_HEADERS = {
     "content-length",
 }
 
+# 선택: 쉼표로 구분해 제한하고 싶을 때만 사용 (예: "users.roblox.com,apis.roblox.com")
+# 비워 두면 모든 외부 도메인 허용
+ALLOWED_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get("ALLOWED_HOSTS", "").split(",")
+    if h.strip()
+}
+
+
+def _is_blocked_host(host: str) -> bool:
+    h = host.lower().strip()
+    if not h or h in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+        return True
+    if ALLOWED_HOSTS and h not in ALLOWED_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+    except ValueError:
+        return False
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not TARGET_URL:
-        raise RuntimeError("TARGET_URL 환경변수가 설정되지 않았습니다.")
-
     app.state.client = httpx.AsyncClient(
-        base_url=TARGET_URL,
         timeout=httpx.Timeout(60.0, connect=10.0),
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         follow_redirects=False,
     )
     try:
@@ -44,33 +62,29 @@ async def healthz():
     return PlainTextResponse("ok", status_code=200)
 
 
-def _client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else ""
-
-
 @app.api_route(
-    "/{path:path}",
+    "/proxy/{host}/{path:path}",
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
 )
-async def reverse_proxy(request: Request, path: str):
+async def dynamic_proxy(request: Request, host: str, path: str):
+    if _is_blocked_host(host):
+        return PlainTextResponse("Blocked host", status_code=403)
+
     client: httpx.AsyncClient = request.app.state.client
+    target_url = f"https://{host}/{path}"
+
+    parsed = urlparse(target_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return PlainTextResponse("Invalid target", status_code=400)
 
     headers = {
         k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS
     }
-    ip = _client_ip(request)
-    if ip:
-        headers["X-Forwarded-For"] = ip
-    headers["X-Forwarded-Proto"] = request.headers.get("x-forwarded-proto", request.url.scheme)
-    headers["X-Forwarded-Host"] = request.headers.get("host", "")
-
     body = await request.body()
+
     upstream_req = client.build_request(
         method=request.method,
-        url=f"/{path}",
+        url=target_url,
         params=request.query_params,
         headers=headers,
         content=body,
